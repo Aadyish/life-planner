@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{BOT}}: your life planner in iMessage</title>
+<style>
+  :root { --bg:#fbf7f2; --ink:#1d1b19; --muted:#6b645c; --card:#fff; --line:#e9e1d6; --accent:#0a84ff; --green:#1f7a4d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:720px; margin:0 auto; padding:32px 20px 64px; }
+  h1 { font-size:34px; line-height:1.15; margin:8px 0 10px; letter-spacing:-0.5px; }
+  .tag { color:var(--muted); font-size:18px; margin:0 0 22px; }
+  .cta { display:block; text-align:center; background:var(--accent); color:#fff; text-decoration:none; font-weight:600; font-size:20px; padding:18px; border-radius:16px; }
+  .cta small { display:block; font-weight:400; font-size:14px; opacity:.9; }
+  .steps { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin:22px 0; }
+  .step { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px; font-size:14px; }
+  .step b { display:block; font-size:15px; margin-bottom:2px; }
+  h2 { font-size:18px; margin:30px 0 10px; }
+  .chat { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; min-height:120px; }
+  .msg { max-width:85%; padding:8px 12px; border-radius:18px; margin:6px 0; white-space:pre-wrap; font-size:15px; }
+  .user { background:var(--accent); color:#fff; margin-left:auto; border-bottom-right-radius:4px; }
+  .bot { background:#e9e9eb; color:#111; border-bottom-left-radius:4px; }
+  .meta { font-size:12px; color:var(--muted); }
+  form { display:flex; gap:8px; margin-top:10px; }
+  input { flex:1; padding:12px 14px; border-radius:12px; border:1px solid var(--line); font-size:16px; }
+  button { padding:12px 16px; border-radius:12px; border:0; background:var(--ink); color:#fff; font-size:15px; cursor:pointer; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .chip { font-size:13px; background:#fff; border:1px solid var(--line); border-radius:999px; padding:5px 10px; cursor:pointer; }
+  footer { margin-top:36px; color:var(--muted); font-size:13px; }
+  @media (max-width:560px) { .steps { grid-template-columns:1fr; } h1 { font-size:28px; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="meta">📅 {{BOT}} · no app, no login</div>
+  <h1>A life planner you never have to open.</h1>
+  <p class="tag">Text your day in one message. It plans it, nudges you at the right time, and you tick things off with a ❤️.</p>
+
+  <a class="cta" href="sms:{{PHONE}}?&body=START">Text START to begin 💬<small>Opens iMessage, one tap</small></a>
+
+  <div class="steps">
+    <div class="step"><b>1. Tell it</b>"plan my day: gym, laundry, call mum at 6"</div>
+    <div class="step"><b>2. Get nudged</b>"⏰ Gym at 10:00! ❤️ when done"</div>
+    <div class="step"><b>3. React</b>❤️ = done · 👎 = push back an hour</div>
+  </div>
+
+  <h2>Try it here (no phone needed)</h2>
+  <div class="chat" id="try"></div>
+  <form id="f"><input id="q" placeholder="remind me in 1 min to stretch" autocomplete="off"><button>Send</button></form>
+  <div class="chips">
+    <span class="chip">plan my day: gym, laundry, call mum at 6</span>
+    <span class="chip">move gym to 9pm</span>
+    <span class="chip">focus 25 on essay</span>
+    <span class="chip">status</span>
+    <span class="chip">list</span>
+  </div>
+
+  <h2>Live conversations (anonymised)</h2>
+  <div class="chat" id="live"><div class="meta">Loading…</div></div>
+
+  <footer>Phone numbers and emails are never shown. API: <code>GET /api/health</code> · <code>GET /api/turns</code> · <code>POST /api/brain</code></footer>
+</main>
+<script>
+  const session = 'web' + Math.random().toString(36).slice(2, 8);
+  const tryBox = document.getElementById('try');
+  function bubble(box, role, text) { const d = document.createElement('div'); d.className = 'msg ' + role; d.textContent = text; box.appendChild(d); box.scrollTop = box.scrollHeight; }
+  async function send(text) {
+    bubble(tryBox, 'user', text);
+    try {
+      const r = await fetch('/api/brain', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, session }) });
+      const j = await r.json(); bubble(tryBox, 'bot', j.reply || j.error || 'Hmm, try again');
+    } catch { bubble(tryBox, 'bot', 'Network error, try again'); }
+  }
+  document.getElementById('f').onsubmit = (e) => { e.preventDefault(); const q = document.getElementById('q'); if (q.value.trim()) { send(q.value.trim()); q.value = ''; } };
+  document.querySelectorAll('.chip').forEach((c) => c.onclick = () => send(c.textContent));
+  async function loadLive() {
+    try {
+      const j = await (await fetch('/api/turns')).json();
+      const box = document.getElementById('live'); box.innerHTML = '';
+      if (!j.turns.length) box.innerHTML = '<div class="meta">No conversations yet. Be the first: tap the button above.</div>';
+      j.turns.forEach((t) => bubble(box, t.role === 'user' ? 'user' : 'bot', t.text));
+    } catch {}
+  }
+  loadLive(); setInterval(loadLive, 5000);
+</script>
+</body>
+</html>
