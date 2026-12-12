@@ -4,6 +4,8 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { scheduleTasks } = require('./scheduler');
+const googleCalendar = require('./google_calendar');
 
 // ---------- config ----------
 const PORT = Number(process.env.PORT || 3000);
@@ -11,10 +13,11 @@ const LINQ_API_BASE = (process.env.LINQ_API_BASE || 'https://api.linqapp.com/api
 const LINQ_API_KEY = process.env.LINQ_API_KEY || '';
 const LINQ_WEBHOOK_SECRET = process.env.LINQ_WEBHOOK_SECRET || '';
 const LINQ_PHONE = process.env.LINQ_PHONE_E164 || '+15550101234';
-const LLM_BASE_URL = (process.env.LLM_BASE_URL || '').replace(/\/$/, '');
-const LLM_API_KEY = process.env.LLM_API_KEY || '';
-const LLM_MODEL = process.env.LLM_MODEL || '';
-const HASH_SECRET = process.env.HASH_SECRET || 'change-me';
+const ASI_ONE_API_KEY = process.env.ASI_ONE_API_KEY || '';
+const LLM_BASE_URL = (process.env.LLM_BASE_URL || (ASI_ONE_API_KEY ? 'https://api.asi1.ai/v1' : '')).replace(/\/$/, '');
+const LLM_API_KEY = process.env.LLM_API_KEY || ASI_ONE_API_KEY;
+const LLM_MODEL = process.env.LLM_MODEL || (ASI_ONE_API_KEY ? 'asi1' : '');
+const HASH_SECRET = process.env.HASH_SECRET || crypto.randomBytes(32).toString('hex');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const TZ = 'Europe/London';
 const LLM_TIMEOUT_MS = 6000;
@@ -119,6 +122,14 @@ function remindAtFor(due) {
   const lead = due - Date.now() > 15 * 60e3 ? 5 * 60e3 : 0;
   return new Date(due - lead).toISOString();
 }
+async function syncCalendarTask(task) {
+  if (!googleCalendar.configured()) return false;
+  try {
+    task.googleEventId = await googleCalendar.upsertTask(task);
+    save();
+    return true;
+  } catch (e) { console.warn('Google Calendar sync failed:', e.message); return false; }
+}
 function progressLine(u) {
   const t = todayTasks(u);
   if (!t.length) return '';
@@ -132,36 +143,62 @@ function nextPending(u, exceptId) {
 
 // ---------- actions (the "tools") ----------
 const actions = {
-  add_task(u, { title, due_at, in_minutes }) {
+  async add_task(u, { title, due_at, in_minutes, duration_minutes }) {
     if (!title) return '🤔 What should I remind you about?';
     let due = in_minutes != null ? new Date(Date.now() + Number(in_minutes) * 60e3) : parseLocal(due_at);
     if (!due || isNaN(due)) due = new Date(Date.now() + 60 * 60e3);
-    const t = { id: newId(), user: u.key, title: String(title).slice(0, 80), dueAt: due.toISOString(), remindAt: remindAtFor(due.getTime()), status: 'pending', nudged: false, nudgeMsgId: null, createdAt: new Date().toISOString() };
+    const t = { id: newId(), user: u.key, title: String(title).slice(0, 80), dueAt: due.toISOString(), remindAt: remindAtFor(due.getTime()), durationMinutes: Math.max(5, Number(duration_minutes) || 15), fixed: due_at != null, status: 'pending', nudged: false, nudgeMsgId: null, createdAt: new Date().toISOString() };
     db.tasks.push(t); save();
+    await syncCalendarTask(t);
     const soon = due - Date.now() < 15 * 60e3;
     return `✅ ${t.title} · ${when(due)}. I'll nudge you ${soon ? 'then' : '5 min before'}.`;
   },
-  plan_day(u, { date, items }) {
+  async plan_day(u, { date, items }) {
     if (!Array.isArray(items) || !items.length) return '🤔 What do you want on the plan?';
-    const base = date ? parseLocal(`${date}T09:00`) : new Date();
-    const n = lp(base || new Date());
-    const isToday = dayKey(base || new Date()) === dayKey(new Date());
-    let cursorH = isToday ? Math.max(lp(new Date()).h + 1, 9) : 10;
-    const made = [];
-    for (const it of items.slice(0, 12)) {
-      let due = null;
-      if (it.time) {
-        const m = String(it.time).match(/(\d{1,2}):(\d{2})/);
-        if (m) due = londonToDate(n.y, n.m, n.d, +m[1], +m[2]);
+    const targetDay = date || dayKey(new Date());
+    const dayStart = parseLocal(`${targetDay}T00:00`);
+    const dayEnd = parseLocal(`${targetDay}T23:59`);
+    if (!dayStart || !dayEnd) return '🤔 I could not read that date.';
+    let rangeStart = londonToDate(lp(dayStart).y, lp(dayStart).m, lp(dayStart).d, 9, 0);
+    if (targetDay === dayKey(new Date())) rangeStart = new Date(Math.max(rangeStart.getTime(), Math.ceil(Date.now() / 900000) * 900000));
+    const rangeEnd = londonToDate(lp(dayEnd).y, lp(dayEnd).m, lp(dayEnd).d, 22, 0);
+    const existing = userTasks(u).filter((t) => t.status === 'pending' && dayKey(new Date(t.dueAt)) === targetDay);
+    const ownedIds = new Set(existing.map((t) => t.googleEventId).filter(Boolean));
+    let externalBusy = [];
+    try { externalBusy = await googleCalendar.listBusy(rangeStart, rangeEnd, ownedIds); }
+    catch (e) { console.warn('Google Calendar availability failed:', e.message); }
+    const scheduledExisting = existing.map((t) => ({ id: t.id, title: t.title, startAt: t.fixed === false ? null : t.dueAt, fixed: t.fixed !== false, durationMinutes: t.durationMinutes || 30, deadline: t.deadline, priority: t.priority, task: t }));
+    const incoming = items.slice(0, 12).map((it) => {
+      const tm = it.time && String(it.time).match(/^(\d{1,2}):(\d{2})$/);
+      const st = tm ? londonToDate(lp(dayStart).y, lp(dayStart).m, lp(dayStart).d, +tm[1], +tm[2]) : null;
+      const deadline = it.deadline ? parseLocal(`${targetDay}T${it.deadline}`) : null;
+      return { id: null, title: String(it.title || 'Task').slice(0, 80), startAt: st?.toISOString() || null, fixed: !!st, durationMinutes: it.duration_minutes || 30, deadline: deadline?.toISOString(), priority: it.priority || 'medium', task: null };
+    });
+    const candidates = [...scheduledExisting, ...incoming];
+    const result = scheduleTasks(candidates, externalBusy, { dayStart: rangeStart, dayEnd: rangeEnd, stepMinutes: 15 });
+    const placed = [];
+    for (const item of result.tasks) {
+      if (!item.scheduled) continue;
+      let t = item.task;
+      if (!t) {
+        t = { id: newId(), user: u.key, title: item.title, dueAt: item.startAt, remindAt: remindAtFor(Date.parse(item.startAt)), status: 'pending', nudged: false, nudgeMsgId: null, createdAt: new Date().toISOString() };
+        db.tasks.push(t);
+      } else if (t.dueAt !== item.startAt) {
+        t.dueAt = item.startAt; t.remindAt = remindAtFor(Date.parse(item.startAt)); t.nudged = false;
       }
-      if (!due) { due = londonToDate(n.y, n.m, n.d, Math.min(cursorH, 22), 0); cursorH += 2; }
-      const t = { id: newId(), user: u.key, title: String(it.title || 'Task').slice(0, 80), dueAt: due.toISOString(), remindAt: remindAtFor(due.getTime()), status: 'pending', nudged: false, nudgeMsgId: null, createdAt: new Date().toISOString() };
-      db.tasks.push(t); made.push(t);
+      t.durationMinutes = item.durationMinutes; t.fixed = !!item.fixed; t.priority = item.priority || 'medium';
+      if (item.deadlineAt) t.deadline = item.deadlineAt.toISOString();
+      t.endsAt = item.endAt;
+      placed.push(t);
     }
     save();
-    made.sort((a, b) => a.dueAt.localeCompare(b.dueAt));
-    const head = `📋 Plan for ${dayLabel(new Date(made[0].dueAt))}`;
-    return `${head}\n${made.map((t) => `${hhmm(new Date(t.dueAt))} ${t.title}`).join('\n')}\nI'll nudge you before each one. ❤️ = done · 👎 = later`;
+    for (const t of placed) await syncCalendarTask(t);
+    const conflicts = result.conflicts.length ? `\n⚠️ Conflicts: ${result.conflicts.map((c) => `${c.title} overlaps ${c.with.join(', ')}`).join('; ')}` : '';
+    const unscheduled = result.tasks.filter((t) => !t.scheduled).map((t) => t.title);
+    const note = unscheduled.length ? `\n⚠️ Couldn't fit: ${unscheduled.join(', ')}.` : '';
+    const ordered = placed.sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+    const head = `📋 Plan for ${dayLabel(new Date(rangeStart))}`;
+    return `${head}\n${ordered.map((t) => `${hhmm(new Date(t.dueAt))} ${t.title}`).join('\n')}${conflicts}${note}\nI'll nudge you before each one. ❤️ = done · 👎 = later`;
   },
   list_tasks(u) {
     const t = upcomingTasks(u).filter((x) => x.status !== 'deleted');
@@ -175,26 +212,50 @@ const actions = {
     const nx = nextPending(u, t.id);
     return `Nice 💪 ${t.title} done. ${progressLine(u)}${nx ? `\nNext: ${nx.title} at ${hhmm(new Date(nx.dueAt))}` : ''}`.trim();
   },
-  reschedule_task(u, { task, new_due_at, in_minutes }) {
+  async reschedule_task(u, { task, new_due_at, in_minutes }) {
     const t = resolveTask(u, task);
     if (!t) return `🤔 Couldn't find "${task}".`;
     const due = in_minutes != null ? new Date(Date.now() + Number(in_minutes) * 60e3) : parseLocal(new_due_at);
     if (!due || isNaN(due)) return '🤔 When should I move it to?';
-    t.dueAt = due.toISOString(); t.remindAt = remindAtFor(due.getTime()); t.nudged = false; t.status = 'pending'; save();
-    return `🔁 ${t.title} moved to ${when(due)}.`;
+    const d = lp(due); let start = londonToDate(d.y, d.m, d.d, 9, 0); const end = londonToDate(d.y, d.m, d.d, 22, 0);
+    if (dayKey(due) === dayKey(new Date())) start = new Date(Math.max(start.getTime(), Math.ceil(Date.now() / 900000) * 900000));
+    const sameDay = userTasks(u).filter((x) => x.status === 'pending' && x.id !== t.id && dayKey(new Date(x.dueAt)) === dayKey(due));
+    const owned = new Set([...sameDay, t].map((x) => x.googleEventId).filter(Boolean));
+    let externalBusy = [];
+    try { externalBusy = await googleCalendar.listBusy(start, end, owned); } catch (e) { console.warn('Google Calendar availability failed:', e.message); }
+    const target = { id: t.id, title: t.title, startAt: due.toISOString(), fixed: true, durationMinutes: t.durationMinutes || 30, task: t };
+    const neighbors = sameDay.map((x) => ({ id: x.id, title: x.title, startAt: x.fixed === false ? null : x.dueAt, fixed: x.fixed !== false, durationMinutes: x.durationMinutes || 30, priority: x.priority, deadline: x.deadline, task: x }));
+    const originalTimes = new Map(sameDay.map((x) => [x.id, x.dueAt]));
+    const result = scheduleTasks([target, ...neighbors], externalBusy, { dayStart: start, dayEnd: end });
+    const placed = [];
+    for (const item of result.tasks) {
+      if (!item.scheduled) continue;
+      const taskObj = item.task;
+      if (taskObj.dueAt !== item.startAt) { taskObj.dueAt = item.startAt; taskObj.remindAt = remindAtFor(Date.parse(item.startAt)); taskObj.nudged = false; }
+      taskObj.fixed = !!item.fixed; taskObj.durationMinutes = item.durationMinutes; taskObj.endsAt = item.endAt;
+      placed.push(taskObj);
+    }
+    save();
+    for (const item of placed) await syncCalendarTask(item);
+    const displaced = placed.filter((x) => x.id !== t.id && sameDay.some((old) => old.id === x.id && originalTimes.get(old.id) !== x.dueAt));
+    const conflict = result.conflicts.some((c) => c.taskId === t.id);
+    return `🔁 ${t.title} moved to ${when(due)}.${conflict ? ' ⚠️ This overlaps another fixed appointment.' : ''}${displaced.length ? `\nI moved ${displaced.map((x) => x.title).join(', ')} to clear space.` : ''}`;
   },
-  snooze_task(u, { task, minutes }) {
+  async snooze_task(u, { task, minutes }) {
     const t = resolveTask(u, task) || (task == null ? lastNudged(u) : null);
     if (!t) return '🤔 Which task should I push back?';
     const mins = Number(minutes) || 60;
     const due = new Date(Date.now() + mins * 60e3);
-    t.dueAt = due.toISOString(); t.remindAt = due.toISOString(); t.nudged = false; save();
+    t.dueAt = due.toISOString(); t.remindAt = due.toISOString(); t.nudged = false;
+    t.endsAt = new Date(due.getTime() + (t.durationMinutes || 15) * 60000).toISOString(); save();
+    await syncCalendarTask(t);
     return `😴 ${t.title} pushed to ${hhmm(due)}.`;
   },
-  delete_task(u, { task }) {
+  async delete_task(u, { task }) {
     const t = resolveTask(u, task);
     if (!t) return `🤔 Couldn't find "${task}".`;
     t.status = 'deleted'; save();
+    try { await googleCalendar.removeTask(t); } catch (e) { console.warn('Google Calendar delete failed:', e.message); }
     return `🗑️ Removed ${t.title}.`;
   },
   start_focus(u, { minutes, label }) {
@@ -247,8 +308,8 @@ React ❤️ to a reminder to tick it off, 👎 to push it back an hour.`;
 // ---------- LLM (OpenAI-compatible chat completions with tools) ----------
 const S = (props, required = []) => ({ type: 'object', properties: props, required });
 const TOOLS = [
-  ['add_task', 'Add one task/reminder. Use in_minutes for relative times ("in 10 min"), due_at for clock times.', S({ title: { type: 'string' }, due_at: { type: 'string', description: 'Local London time YYYY-MM-DDTHH:MM' }, in_minutes: { type: 'number' } }, ['title'])],
-  ['plan_day', 'Plan several tasks for a day. Give time HH:MM only if the user said one.', S({ date: { type: 'string', description: 'YYYY-MM-DD, omit for today' }, items: { type: 'array', items: S({ title: { type: 'string' }, time: { type: 'string', description: 'HH:MM 24h' } }, ['title']) } }, ['items'])],
+  ['add_task', 'Add one task/reminder. Use in_minutes for relative times ("in 10 min"), due_at for clock times.', S({ title: { type: 'string' }, due_at: { type: 'string', description: 'Local London time YYYY-MM-DDTHH:MM' }, in_minutes: { type: 'number' }, duration_minutes: { type: 'number' } }, ['title'])],
+  ['plan_day', 'Schedule tasks deterministically around fixed appointments and Google Calendar busy periods. Give time only when the user stated a fixed time; include reasonable durations and deadlines when given.', S({ date: { type: 'string', description: 'YYYY-MM-DD, omit for today' }, items: { type: 'array', items: S({ title: { type: 'string' }, time: { type: 'string', description: 'Fixed time HH:MM 24h, only when stated' }, duration_minutes: { type: 'number' }, deadline: { type: 'string', description: 'Deadline clock time HH:MM' }, priority: { type: 'string', enum: ['high', 'medium', 'low'] } }, ['title']) } }, ['items'])],
   ['list_tasks', 'Show the plan / what is left.', S({})],
   ['complete_task', 'Mark a task done. task = id like t12 or title words.', S({ task: { type: 'string' } }, ['task'])],
   ['reschedule_task', 'Move a task to a new time.', S({ task: { type: 'string' }, new_due_at: { type: 'string', description: 'YYYY-MM-DDTHH:MM London' }, in_minutes: { type: 'number' } }, ['task'])],
@@ -330,7 +391,7 @@ async function think(u, text) {
   const out = [];
   for (const c of calls.slice(0, 6)) {
     const fn = actions[c.name];
-    out.push(fn ? fn(u, c.args || {}) : HELP);
+    out.push(fn ? await fn(u, c.args || {}) : HELP);
   }
   return out.filter(Boolean).join('\n\n') || HELP;
 }
@@ -393,7 +454,7 @@ async function handleEvent(evt) {
     if (!u) return;
     let reply = null;
     if (['love', 'like', 'emphasize'].includes(d.reaction_type)) reply = actions.complete_task(u, { task: t.id });
-    else if (d.reaction_type === 'dislike') reply = actions.snooze_task(u, { task: t.id, minutes: 60 });
+    else if (d.reaction_type === 'dislike') reply = await actions.snooze_task(u, { task: t.id, minutes: 60 });
     if (reply) { logTurn(u, 'user', `[reacted ${d.reaction_type}]`); await linqSend(u.chatId, reply); logTurn(u, 'bot', reply); }
   }
 }
@@ -429,6 +490,7 @@ setInterval(() => tick().catch((e) => console.error('tick', e)), WORKER_EVERY_MS
 // ---------- HTTP ----------
 const PAGE = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
 const brainHits = new Map();
+let googleOAuthState = null;
 function json(res, code, obj) { res.writeHead(code, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(obj)); }
 function readBody(req, limit = 1e6) {
   return new Promise((resolve, reject) => {
@@ -447,7 +509,26 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(PAGE.replaceAll('{{PHONE}}', LINQ_PHONE).replaceAll('{{BOT}}', BOT_NAME));
     }
-    if (req.method === 'GET' && url.pathname === '/api/health') return json(res, 200, { ok: true, time: new Date().toISOString(), llm: !!(LLM_BASE_URL && LLM_API_KEY && LLM_MODEL), linq: !!LINQ_API_KEY });
+    if (req.method === 'GET' && url.pathname === '/oauth/google/start') {
+      if (!googleCalendar.oauthConfigured()) return json(res, 503, { error: 'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET first.' });
+      googleOAuthState = crypto.randomBytes(24).toString('hex');
+      const redirectUri = process.env.GOOGLE_REDIRECT_URI || `http://localhost:${PORT}/oauth/google/callback`;
+      res.writeHead(302, { location: googleCalendar.authorizationUrl(googleOAuthState, redirectUri), 'cache-control': 'no-store' });
+      return res.end();
+    }
+    if (req.method === 'GET' && url.pathname === '/oauth/google/callback') {
+      const state = url.searchParams.get('state');
+      const code = url.searchParams.get('code');
+      const redirectUri = process.env.GOOGLE_REDIRECT_URI || `http://localhost:${PORT}/oauth/google/callback`;
+      if (!googleOAuthState || !state || state !== googleOAuthState || !code) return json(res, 400, { error: 'Invalid or expired Google authorization. Start again at /oauth/google/start.' });
+      googleOAuthState = null;
+      try {
+        await googleCalendar.exchangeCode(code, redirectUri);
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        return res.end('<h1>Google Calendar connected</h1><p>You can close this page and return to Life Planner.</p>');
+      } catch (e) { console.error('Google OAuth failed:', e.message); return json(res, 502, { error: 'Google authorization failed. Please start again.' }); }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/health') return json(res, 200, { ok: true, time: new Date().toISOString(), llm: !!(LLM_BASE_URL && LLM_API_KEY && LLM_MODEL), asione: !!ASI_ONE_API_KEY, linq: !!LINQ_API_KEY, googleCalendar: googleCalendar.configured() });
     if (req.method === 'GET' && url.pathname === '/api/turns') {
       const real = db.turns.filter((t) => !t.demo);
       const src = real.length ? real : db.turns;
@@ -486,4 +567,4 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) server.listen(PORT, () => console.log(`${BOT_NAME} listening on :${PORT}`));
-module.exports = { server, think, ruleParse, verifySignature, getUser, actions, tick, db };
+module.exports = { server, think, ruleParse, verifySignature, getUser, actions, tick, db, syncCalendarTask };
