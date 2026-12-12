@@ -4,6 +4,6 @@
   "private": true,
   "description": "Life planner over iMessage via Linq (Merry Shipmas)",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node test.js" },
+  "scripts": { "start": "node server.js", "test": "node test.js && node test_asi.js" },
   "engines": { "node": ">=20" }
 }

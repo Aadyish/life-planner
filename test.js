@@ -2,8 +2,53 @@ process.env.DATA_DIR = require('path').join(require('os').tmpdir(), 'lp-test-' +
 process.env.LINQ_WEBHOOK_SECRET = 'whsec_' + Buffer.from('supersecretkey123').toString('base64');
 const crypto = require('crypto');
 const { server, think, verifySignature, getUser, tick, db } = require('./server.js');
+const { scheduleTasks } = require('./scheduler.js');
+const googleCalendar = require('./google_calendar.js');
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exitCode = 1; } else console.log('ok  ', m); };
 (async () => {
+  const scheduled = scheduleTasks([
+    { id: 'fixed', title: 'appointment', fixed: true, startAt: '2026-12-14T10:00:00.000Z', durationMinutes: 60 },
+    { id: 'flex', title: 'study', fixed: false, durationMinutes: 60 },
+  ], [{ start: '2026-12-14T09:00:00.000Z', end: '2026-12-14T09:45:00.000Z', title: 'calendar event' }], {
+    dayStart: '2026-12-14T09:00:00.000Z', dayEnd: '2026-12-14T13:00:00.000Z',
+  });
+  assert(scheduled.tasks[0].startAt === '2026-12-14T10:00:00.000Z' && scheduled.tasks[1].startAt === '2026-12-14T11:00:00.000Z', 'deterministic schedule avoids calendar and fixed appointments');
+  const collided = scheduleTasks([
+    { id: 'fixed', title: 'appointment', fixed: true, startAt: '2026-12-14T10:00:00.000Z', durationMinutes: 60 },
+  ], [{ start: '2026-12-14T10:30:00.000Z', end: '2026-12-14T11:00:00.000Z', title: 'Google Calendar' }], {
+    dayStart: '2026-12-14T09:00:00.000Z', dayEnd: '2026-12-14T13:00:00.000Z',
+  });
+  assert(collided.conflicts.length === 1, 'fixed appointment conflict detected');
+
+  const oldFetch = global.fetch;
+  const oldGoogle = Object.fromEntries(['GOOGLE_ACCESS_TOKEN', 'GOOGLE_REFRESH_TOKEN', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_CALENDAR_ID'].map((k) => [k, process.env[k]]));
+  process.env.GOOGLE_ACCESS_TOKEN = 'test-token'; process.env.GOOGLE_CALENDAR_ID = 'primary';
+  const googleCalls = [];
+  global.fetch = async (url, options = {}) => {
+    googleCalls.push({ url: String(url), method: options.method || 'GET' });
+    if (String(url).includes('/events?')) return { ok: true, status: 200, json: async () => ({ items: [{ id: 'busy', start: { dateTime: '2026-12-14T10:00:00Z' }, end: { dateTime: '2026-12-14T11:00:00Z' } }, { id: 'owned', start: { dateTime: '2026-12-14T11:00:00Z' }, end: { dateTime: '2026-12-14T12:00:00Z' } }] }) };
+    if (options.method === 'DELETE') return { ok: true, status: 204, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ id: 'planner-event' }) };
+  };
+  const busy = await googleCalendar.listBusy('2026-12-14T09:00:00Z', '2026-12-14T18:00:00Z', new Set(['owned']));
+  assert(busy.length === 1 && busy[0].start.includes('10:00'), 'Google Calendar busy events exclude planner-owned events');
+  const ev = await googleCalendar.upsertTask({ id: 't-calendar', title: 'Test event', dueAt: '2026-12-14T10:00:00Z', durationMinutes: 30 });
+  assert(ev === 'planner-event' && googleCalls.some((x) => x.method === 'POST'), 'Google Calendar event created');
+  await googleCalendar.upsertTask({ id: 't-calendar', googleEventId: 'planner-event', title: 'Test event', dueAt: '2026-12-14T11:00:00Z', durationMinutes: 30 });
+  await googleCalendar.removeTask({ googleEventId: 'planner-event' });
+  assert(googleCalls.some((x) => x.method === 'PATCH') && googleCalls.some((x) => x.method === 'DELETE'), 'Google Calendar event rescheduled and deleted');
+  delete process.env.GOOGLE_ACCESS_TOKEN; delete process.env.GOOGLE_REFRESH_TOKEN;
+  process.env.GOOGLE_CLIENT_ID = 'client-id'; process.env.GOOGLE_CLIENT_SECRET = 'client-secret';
+  const authUrl = new URL(googleCalendar.authorizationUrl('state-value', 'http://localhost:3000/oauth/google/callback'));
+  assert(authUrl.searchParams.get('scope') === 'https://www.googleapis.com/auth/calendar.events' && authUrl.searchParams.get('access_type') === 'offline', 'Google OAuth requests calendar access and a refresh token');
+  global.fetch = async (url) => ({ ok: true, status: 200, json: async () => String(url).includes('oauth2.googleapis.com') ? (googleCalls.push({ method: 'TOKEN' }), { refresh_token: 'local-test-refresh' }) : ({}) });
+  await googleCalendar.exchangeCode('test-code', 'http://localhost:3000/oauth/google/callback');
+  assert(googleCalendar.configured(), 'Google OAuth token stored in local data directory');
+  global.fetch = async (url) => ({ ok: true, status: 200, json: async () => ({ access_token: 'refreshed-access', expires_in: 3600 }) });
+  assert(await googleCalendar.accessToken() === 'refreshed-access', 'Google OAuth refresh token obtains an access token');
+  global.fetch = oldFetch;
+  for (const [k, v] of Object.entries(oldGoogle)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+
   const u = getUser({ demoSession: 't1' });
   let r = await think(u, 'START'); assert(/planner/.test(r), 'welcome');
   r = await think(u, 'plan my day: gym, laundry, groceries, call mum at 6'); console.log(r); assert(/18:00 call mum/.test(r), 'plan with time');
